@@ -20,6 +20,8 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.swing.JFrame;
 import javax.swing.JTextField;
@@ -159,15 +161,18 @@ class VoiceMenu  implements APICallback{
 		// lock percent (key 9), snapshotted at arm time: both sides' stop and target once hedged.
 		// A later key-9 change does not reach an already-armed guard, the same as the trigger above.
 		final double lockPercent;
+		// trigger percent (key 8), snapshotted the same way - also sizes the hedge, in ReverseTask.
+		final double triggerPercent;
 		IOrder reverse; // the opposite position, once it exists
 		volatile boolean hedged; // the reverse position was opened; the guard never fires again
 		volatile boolean firing; // an order submission or modification is with the broker
 
-		ReverseGuard(IOrder original, double threshold, double originalStopDistance, double lockPercent) {
+		ReverseGuard(IOrder original, double threshold, double originalStopDistance, double lockPercent, double triggerPercent) {
 			this.original = original;
 			this.threshold = threshold;
 			this.originalStopDistance = originalStopDistance;
 			this.lockPercent = lockPercent;
+			this.triggerPercent = triggerPercent;
 		}
 	}
 
@@ -193,6 +198,12 @@ class VoiceMenu  implements APICallback{
 				double distance = price * guard.lockPercent / 100.0 / instrument.getLeverageUse();
 				double pip = instrument.getPipValue();
 				boolean reverseLong = !original.isLong();
+				double reverseAmount = computeReverseAmount(original, guard.triggerPercent);
+				if (reverseAmount <= 0) {
+					reverseGuards.remove(guard);
+					speak("The reverse position for " + label + " would be zero at this trigger percent. Nothing was changed.");
+					return false;
+				}
 
 				try {
 					double slippage = price * 0.0002 / pip;
@@ -200,7 +211,7 @@ class VoiceMenu  implements APICallback{
 							label + "R",
 							instrument,
 							reverseLong ? OrderCommand.BUY : OrderCommand.SELL,
-							original.getAmount(),
+							reverseAmount,
 							0,
 							slippage,
 							roundToPip(reverseLong ? price - distance : price + distance, pip),
@@ -1132,8 +1143,8 @@ class VoiceMenu  implements APICallback{
 					formatPrice(profit),
 					Math.round(position.getAmount()),
 					position.getInstrument().getName(),
-					formatPrice(position.getOpenPrice()),
-					formatPrice(position.getClosePrice()),
+					formatPrice(position.getOpenPrice(), !shift, findMyInstrument(position.getInstrument())),
+					formatPrice(position.getClosePrice(), !shift, findMyInstrument(position.getInstrument())),
 					MyUtils.formatTime(position.getCloseTime())
 					));
 		}
@@ -1417,14 +1428,36 @@ class VoiceMenu  implements APICallback{
 		}
 		IMessage message = MyStrategy.messages.get(idx);
 		String label = (message.getOrder() != null) ? message.getOrder().getLabel() + "," : "";
+		MyInstrument instrument = (message.getOrder() != null) ? findMyInstrument(message.getOrder().getInstrument()) : null;
+		String content = (message.getContent() != null) ? message.getContent().replace("null", "") : "";
+		content = formatMessageContentForSpeech(content, instrument);
 		speak(String.format(
 				"%d, %s: %s %s, %s",
 				idx + 1,
 				message.getType().name().replace('_', ' '),
 				label,
-				(message.getContent() != null) ? message.getContent().replace("null", "") : "",
+				content,
 						MyUtils.formatTime(message.getCreationTime())
 				));
+	}
+	// strips the broker's order/position id numbers (not useful spoken aloud) and shortens
+	// any price number to the same short format used elsewhere, whatever the message's own
+	// wording is. The quantity ("0.005 mil.") is always followed by "mil." and is the only
+	// other decimal number the broker's messages contain, so that suffix is what tells a
+	// price apart from a quantity.
+	private String formatMessageContentForSpeech(String content, MyInstrument instrument) {
+		content = content.replaceAll("(?i)\\s*-?\\s*Position\\s*#\\d+", "");
+		content = content.replaceAll("#\\d+\\s*", "");
+		content = content.replaceAll("\\(\\s*\\)", ""); // left behind when an id was all a pair of parens held
+
+		Matcher m = Pattern.compile("\\d+\\.\\d+(?!\\s*mil)").matcher(content);
+		StringBuilder sb = new StringBuilder();
+		while (m.find()) {
+			double price = Double.parseDouble(m.group());
+			m.appendReplacement(sb, Matcher.quoteReplacement(formatPrice(price, true, instrument)));
+		}
+		m.appendTail(sb);
+		return sb.toString();
 	}
 	// Account-currency value of a one point move in the instrument's price for this position.
 	// Derived from the platform's own profit figure whenever the position has moved at least a pip,
@@ -1945,8 +1978,21 @@ class VoiceMenu  implements APICallback{
 		return Math.round(rounded * 1000000) / 1000000.0;
 	}
 
+	// hedge size = original * (1 - triggerPercent/100 * 1.2): the wider the trigger (key 8) was
+	// set, the smaller the hedge, since a wider trigger already let more of the move through
+	// before the hedge opens. Floors at 0 instead of going negative for a trigger percent above
+	// 1/1.2 (~83.3), and the increment rounding can still floor it to 0. Shared by the F10 menu's
+	// preview text and by ReverseTask's actual order, so both always agree.
+	private double computeReverseAmount(IOrder order, double triggerPercent) {
+		double sizeFactor = Math.max(0, 1 - triggerPercent / 100.0 * 1.2);
+		double rawReverseAmount = order.getAmount() * 1_000_000 * sizeFactor;
+		return Math.round(rawReverseAmount / order.getInstrument().getTradeAmountIncrement())
+				* order.getInstrument().getTradeAmountIncrement() / 1_000_000.0;
+	}
+
 	// F10's reverse guard choice: watches one position and, the first time it is more than the
-	// trigger percent under water, opens the opposite position of the same size. Fires once and once
+	// trigger percent under water, opens the opposite position (see computeReverseAmount for its
+	// size). Fires once and once
 	// only - after that the guard exists just to set the surviving side's stop when the other one
 	// goes. Callers are expected to have already checked for an existing guard on this order (see the
 	// VK_F10 handler), since re-arming one is handled separately, by replacing it or offering to remove it.
@@ -1963,7 +2009,7 @@ class VoiceMenu  implements APICallback{
 		double stopDistance = (stopLoss > 0) ? Math.abs(order.getOpenPrice() - stopLoss) : 0;
 		double threshold = order.getOpenPrice() * triggerPercent / 100.0
 				/ order.getInstrument().getLeverageUse();
-		reverseGuards.add(new ReverseGuard(order, threshold, stopDistance, lockPercent));
+		reverseGuards.add(new ReverseGuard(order, threshold, stopDistance, lockPercent, triggerPercent));
 		// the guard only ever fires if the position survives long enough to get there. With every
 		// instrument configured at slp 5 and the trigger also at 5 percent, the two land on the same
 		// price and the broker's stop wins, so this is worth saying out loud rather than leaving the
@@ -2048,9 +2094,10 @@ class VoiceMenu  implements APICallback{
 			return "Reverse guard already set. Press enter to remove it.";
 		if (existing != null)
 			return "Reverse guard already opened its reverse position. It cannot be removed this way.";
+		long units = Math.round(computeReverseAmount(pendingGuaranteeOrder, rtp) * 1_000_000);
 		return String.format(
-				"Reverse guard: if it loses %s percent, an opposite position opens. Press enter to confirm.",
-				formatPrice(rtp));
+				"Reverse guard: if it loses %s percent, an opposite position of %d opens. Press enter to confirm.",
+				formatPrice(rtp), units);
 	}
 
 	// a level 'percent' away from the current price, on the profitable or the losing side of the
